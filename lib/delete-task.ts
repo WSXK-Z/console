@@ -6,6 +6,7 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3"
 import { decodeS3UrlEncodedObjectList, decodeS3UrlEncodedObjectVersions } from "./s3-object-encoding"
+import { getServiceErrorMessage } from "./error-handler"
 import type { ManagedTask, TaskHandler, TaskLifecycleStatus } from "./task-manager"
 import { createTaskId } from "./task-id"
 
@@ -86,6 +87,26 @@ function attachForceDeleteHeader(command: DeleteObjectCommand | DeleteObjectsCom
   )
 }
 
+function decodeUrlValue(value: string | undefined): string | undefined {
+  if (value == null) return value
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function toFriendlyError(error: unknown): Error {
+  const raw = error instanceof Error ? error : new Error(String(error ?? "Unknown error"))
+  const friendly = getServiceErrorMessage(error)
+  if (friendly && friendly !== raw.message) {
+    const wrapped = new Error(friendly, { cause: raw })
+    wrapped.name = raw.name || "S3ServiceError"
+    return wrapped
+  }
+  return raw
+}
+
 export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskConfig = {}): DeleteTaskHelpers {
   const maxRetries = config.maxRetries ?? 3
   const retryDelay = config.retryDelay ?? 1000
@@ -103,7 +124,11 @@ export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskCo
 
     if (forceDelete) attachForceDeleteHeader(command)
 
-    await s3Client.send(command, { abortSignal: abortController.signal })
+    try {
+      await s3Client.send(command, { abortSignal: abortController.signal })
+    } catch (error) {
+      throw toFriendlyError(error)
+    }
     task.progress = 100
   }
 
@@ -111,13 +136,28 @@ export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskCo
     const { bucketName, prefix, forceDelete } = task
     const abortController = new AbortController()
     task.abortController = abortController
+    const signal = abortController.signal
 
-    if (forceDelete) {
-      let isTruncated = true
-      let keyMarker: string | undefined
-      let versionIdMarker: string | undefined
+    const listObjects = async (continuationToken?: string) => {
+      try {
+        const data = await s3Client.send(
+          new ListObjectsV2Command({
+            Bucket: bucketName,
+            Prefix: prefix,
+            ContinuationToken: continuationToken,
+            EncodingType: "url",
+          }),
+          { abortSignal: signal },
+        )
+        decodeS3UrlEncodedObjectList(data)
+        return data
+      } catch (error) {
+        throw toFriendlyError(error)
+      }
+    }
 
-      while (isTruncated) {
+    const listVersions = async (keyMarker?: string, versionIdMarker?: string) => {
+      try {
         const data = await s3Client.send(
           new ListObjectVersionsCommand({
             Bucket: bucketName,
@@ -126,10 +166,68 @@ export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskCo
             VersionIdMarker: versionIdMarker,
             EncodingType: "url",
           }),
-          { abortSignal: abortController.signal },
+          { abortSignal: signal },
         )
         decodeS3UrlEncodedObjectVersions(data)
+        return data
+      } catch (error) {
+        throw toFriendlyError(error)
+      }
+    }
 
+    const deleteBatch = async (objects: { Key: string; VersionId?: string }[]) => {
+      const command = new DeleteObjectsCommand({
+        Bucket: bucketName,
+        Delete: { Objects: objects, Quiet: true },
+      })
+      if (forceDelete) attachForceDeleteHeader(command)
+      try {
+        const result = await s3Client.send(command, { abortSignal: signal })
+        assertDeleteObjectsSucceeded(result.Errors)
+      } catch (error) {
+        throw toFriendlyError(error)
+      }
+    }
+
+    // 第一阶段：先只读统计待删除对象总数，用于驱动删除进度的准确计算。
+    let totalCount = 0
+    if (forceDelete) {
+      let isTruncated = true
+      let keyMarker: string | undefined
+      let versionIdMarker: string | undefined
+      while (isTruncated) {
+        const data = await listVersions(keyMarker, versionIdMarker)
+        totalCount += (data.Versions?.length ?? 0) + (data.DeleteMarkers?.length ?? 0)
+        isTruncated = data.IsTruncated ?? false
+        keyMarker = decodeUrlValue(data.NextKeyMarker)
+        versionIdMarker = decodeUrlValue(data.NextVersionIdMarker)
+      }
+    } else {
+      let isTruncated = true
+      let continuationToken: string | undefined
+      while (isTruncated) {
+        const data = await listObjects(continuationToken)
+        totalCount += data.Contents?.length ?? 0
+        isTruncated = data.IsTruncated ?? false
+        continuationToken = decodeUrlValue(data.NextContinuationToken)
+      }
+    }
+
+    task.progress = 10
+
+    let deletedCount = 0
+    const updateProgress = () => {
+      task.progress = totalCount > 0 ? Math.min(99, Math.round(10 + (deletedCount / totalCount) * 89)) : 99
+      task.subInfo = `${deletedCount}/${totalCount}`
+    }
+
+    // 第二阶段：分页列出并批量删除，每批更新进度与已删除数量。
+    if (forceDelete) {
+      let isTruncated = true
+      let keyMarker: string | undefined
+      let versionIdMarker: string | undefined
+      while (isTruncated) {
+        const data = await listVersions(keyMarker, versionIdMarker)
         const objectsToDelete: { Key: string; VersionId?: string }[] = []
         data.Versions?.forEach((v) => {
           if (v.Key) objectsToDelete.push({ Key: v.Key, VersionId: v.VersionId })
@@ -137,50 +235,28 @@ export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskCo
         data.DeleteMarkers?.forEach((m) => {
           if (m.Key) objectsToDelete.push({ Key: m.Key, VersionId: m.VersionId })
         })
-
         if (objectsToDelete.length > 0) {
-          const command = new DeleteObjectsCommand({
-            Bucket: bucketName,
-            Delete: { Objects: objectsToDelete, Quiet: true },
-          })
-          attachForceDeleteHeader(command)
-          const result = await s3Client.send(command, { abortSignal: abortController.signal })
-          assertDeleteObjectsSucceeded(result.Errors)
+          await deleteBatch(objectsToDelete)
+          deletedCount += objectsToDelete.length
+          updateProgress()
         }
-
         isTruncated = data.IsTruncated ?? false
-        keyMarker = data.NextKeyMarker
-        versionIdMarker = data.NextVersionIdMarker
+        keyMarker = decodeUrlValue(data.NextKeyMarker)
+        versionIdMarker = decodeUrlValue(data.NextVersionIdMarker)
       }
     } else {
       let isTruncated = true
       let continuationToken: string | undefined
-
       while (isTruncated) {
-        const data = await s3Client.send(
-          new ListObjectsV2Command({
-            Bucket: bucketName,
-            Prefix: prefix,
-            ContinuationToken: continuationToken,
-            EncodingType: "url",
-          }),
-          { abortSignal: abortController.signal },
-        )
-        decodeS3UrlEncodedObjectList(data)
-
+        const data = await listObjects(continuationToken)
         const objectsToDelete = (data.Contents ?? []).filter((item) => item.Key).map((item) => ({ Key: item.Key! }))
-
         if (objectsToDelete.length > 0) {
-          const command = new DeleteObjectsCommand({
-            Bucket: bucketName,
-            Delete: { Objects: objectsToDelete, Quiet: true },
-          })
-          const result = await s3Client.send(command, { abortSignal: abortController.signal })
-          assertDeleteObjectsSucceeded(result.Errors)
+          await deleteBatch(objectsToDelete)
+          deletedCount += objectsToDelete.length
+          updateProgress()
         }
-
         isTruncated = data.IsTruncated ?? false
-        continuationToken = data.NextContinuationToken
+        continuationToken = decodeUrlValue(data.NextContinuationToken)
       }
     }
     task.progress = 100
@@ -191,7 +267,14 @@ export function createDeleteTaskHelpers(s3Client: S3Client, config: DeleteTaskCo
     if ((task.retryCount ?? 0) >= maxRetries) return false
     const errorMessage = String((error as Error)?.message ?? "").toLowerCase()
     const nonRetryableErrors = ["access denied", "forbidden", "invalid credentials", "bucket not found", "no such key"]
-    return !nonRetryableErrors.some((msg) => errorMessage.includes(msg))
+    if (nonRetryableErrors.some((msg) => errorMessage.includes(msg))) return false
+
+    // rustfs 在自愈/深度扫描时会因对象锁竞争对删除请求返回 503（约 5 秒超时）。
+    // Message 形如 “The service is unavailable. Please retry.”，Code 为 ServiceUnavailable，故用 “unavailable” 匹配。
+    // 对这种“服务端繁忙”错误最多重试 1 次，避免长时间“假死”，尽快暴露真实失败原因。
+    const serverBusy = errorMessage.includes("unavailable") || errorMessage.includes("503")
+    if (serverBusy && (task.retryCount ?? 0) >= 1) return false
+    return true
   }
 
   const handler: TaskHandler<DeleteTask> = {

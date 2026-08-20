@@ -61,6 +61,11 @@ export function TaskItem({ task }: TaskItemProps) {
         <div>{task.subInfo}</div>
         <div>{statusText}</div>
       </div>
+      {task.status === "failed" && task.error && (
+        <div className="break-words text-xs text-destructive" title={task.error}>
+          {task.error}
+        </div>
+      )}
     </div>
   )
 }
